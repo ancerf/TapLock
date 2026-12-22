@@ -39,8 +39,12 @@ class MainActivity : ComponentActivity() {
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
+                            text = "v2.0.0 · Zone: full-screen · Overlay: invisible · Home only: on · Lock screen: on",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
                             text = if (enabled) {
-                                "Accessibility service is active. Double tap the configured zone to lock the screen."
+                                "Accessibility service is active. Double tap anywhere on the screen to turn the screen off."
                             } else {
                                 "Enable TapLock in Android Accessibility Settings to turn the screen off with a double tap."
                             },
