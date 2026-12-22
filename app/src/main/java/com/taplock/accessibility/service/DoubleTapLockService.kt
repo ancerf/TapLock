@@ -9,6 +9,8 @@ import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
@@ -17,6 +19,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.inputmethod.InputMethodManager
 import kotlin.math.hypot
 
 /**
@@ -34,13 +37,21 @@ class DoubleTapLockService : AccessibilityService() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var keyguardManager: KeyguardManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var homePackages: Set<String> = emptySet()
+    private var imePackages: Set<String> = emptySet()
     private var overlayView: View? = null
     private var isScreenInteractive = true
-    private var isLauncherVisible = true
+    private var isLauncherVisible = false
 
     private var lastTapTimeMs = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
+    private var bouncerCooldownUntilMs = 0L
+
+    private val recheckVisibilityRunnable = Runnable {
+        updateOverlayVisibility()
+    }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -48,12 +59,22 @@ class DoubleTapLockService : AccessibilityService() {
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenInteractive = false
                     resetTapState()
+                    mainHandler.removeCallbacks(recheckVisibilityRunnable)
                     updateOverlayVisibility()
                 }
-                Intent.ACTION_SCREEN_ON,
-                Intent.ACTION_USER_PRESENT -> {
+                Intent.ACTION_SCREEN_ON -> {
                     isScreenInteractive = true
                     updateOverlayVisibility()
+                    // Re-check once keyguard state finishes settling after wake.
+                    mainHandler.postDelayed(recheckVisibilityRunnable, 180L)
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    isScreenInteractive = true
+                    resetTapState()
+                    updateOverlayVisibility()
+                    // Re-check after unlock transition completes so the overlay
+                    // detaches immediately if unlocking straight into an app.
+                    mainHandler.postDelayed(recheckVisibilityRunnable, 220L)
                 }
             }
         }
@@ -63,6 +84,7 @@ class DoubleTapLockService : AccessibilityService() {
         super.onServiceConnected()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        refreshKnownPackages()
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -71,16 +93,37 @@ class DoubleTapLockService : AccessibilityService() {
         }
         registerReceiver(screenReceiver, filter)
 
-        attachTouchOverlay()
         updateOverlayVisibility()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
-        // Update launcher state; KeyguardManager separately tracks the lock screen.
-        if (pkg != "com.android.systemui") {
-            isLauncherVisible = isHomePackage(pkg)
+        val cls = event.className?.toString() ?: ""
+        // Pause full-screen detection briefly during PIN/password/pattern entry.
+        if (cls.contains("Pin", ignoreCase = true) ||
+            cls.contains("Password", ignoreCase = true) ||
+            cls.contains("Pattern", ignoreCase = true) ||
+            cls.contains("Bouncer", ignoreCase = true) ||
+            cls.contains("KeyguardInput", ignoreCase = true) ||
+            cls.contains("NumPad", ignoreCase = true)
+        ) {
+            bouncerCooldownUntilMs = SystemClock.uptimeMillis() + 2500L
+            resetTapState()
+        }
+        // Ignore transient overlays, keyboards, and SystemUI when tracking the foreground app.
+        if (pkg == "com.android.systemui" ||
+            pkg == packageName ||
+            pkg == "android" ||
+            pkg in imePackages
+        ) {
+            updateOverlayVisibility()
+            return
+        }
+        val wasLauncher = isLauncherVisible
+        isLauncherVisible = pkg in homePackages
+        if (wasLauncher != isLauncherVisible) {
+            resetTapState()
         }
         updateOverlayVisibility()
     }
@@ -91,6 +134,7 @@ class DoubleTapLockService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(recheckVisibilityRunnable)
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: IllegalArgumentException) {
@@ -103,8 +147,7 @@ class DoubleTapLockService : AccessibilityService() {
         if (overlayView != null) return
 
         val view = View(this).apply {
-            // Subtle debug tint only while showZoneOverlay is enabled in your config.
-            setBackgroundColor(Color.argb(26, 16, 185, 129))
+            setBackgroundColor(Color.TRANSPARENT)
             isClickable = false
             isFocusable = false
             setOnTouchListener { v, event ->
@@ -117,13 +160,19 @@ class DoubleTapLockService : AccessibilityService() {
             type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             format = PixelFormat.TRANSLUCENT
             flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
-            width = WindowManager.LayoutParams.MATCH_PARENT
-            height = dpToPx(180)
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dpToPx(56)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            width = 1
+            height = 1
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
         }
 
         windowManager.addView(view, params)
@@ -144,21 +193,39 @@ class DoubleTapLockService : AccessibilityService() {
     private fun updateOverlayVisibility() {
         val isOnLockScreen = keyguardManager.isKeyguardLocked
         val shouldShow = isScreenInteractive && (isOnLockScreen || isLauncherVisible)
-        overlayView?.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        if (shouldShow) {
+            attachTouchOverlay()
+            overlayView?.visibility = View.VISIBLE
+        } else {
+            detachTouchOverlay()
+        }
     }
 
     private fun handleOverlayTouch(view: View, event: MotionEvent): Boolean {
-        if (event.actionMasked != MotionEvent.ACTION_UP) return false
+        if (event.actionMasked != MotionEvent.ACTION_OUTSIDE) return false
 
         val now = SystemClock.uptimeMillis()
+        if (now < bouncerCooldownUntilMs) {
+            resetTapState()
+            return false
+        }
+
         val deltaMs = now - lastTapTimeMs
-        val deltaPx = hypot(event.rawX - lastTapX, event.rawY - lastTapY)
+        val hasCoords = event.rawX != 0f || event.rawY != 0f
+        val deltaPx = if (hasCoords && (lastTapX != 0f || lastTapY != 0f)) {
+            hypot(event.rawX - lastTapX, event.rawY - lastTapY)
+        } else {
+            0f
+        }
         val slopPx = dpToPx(TOUCH_SLOP_DP).toFloat()
 
-        if (lastTapTimeMs > 0L && deltaMs <= DOUBLE_TAP_WINDOW_MS && deltaPx <= slopPx) {
+        if (lastTapTimeMs > 0L &&
+            deltaMs in MIN_TAP_GAP_MS..DOUBLE_TAP_WINDOW_MS &&
+            deltaPx <= slopPx
+        ) {
             resetTapState()
             performScreenLock(view)
-            return true
+            return false
         }
 
         lastTapTimeMs = now
@@ -183,12 +250,18 @@ class DoubleTapLockService : AccessibilityService() {
         lastTapY = 0f
     }
 
-    private fun isHomePackage(packageName: String): Boolean {
-        val intent = Intent(Intent.ACTION_MAIN).apply {
+    private fun refreshKnownPackages() {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_HOME)
         }
-        val resolveInfo = packageManager.resolveActivity(intent, 0)
-        return resolveInfo?.activityInfo?.packageName == packageName
+        homePackages = packageManager.queryIntentActivities(homeIntent, 0)
+            .mapNotNull { it.activityInfo?.packageName }
+            .toSet()
+
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imePackages = imm.enabledInputMethodList
+            .mapNotNull { it.packageName }
+            .toSet()
     }
 
     private fun dpToPx(dp: Int): Int {
@@ -200,6 +273,7 @@ class DoubleTapLockService : AccessibilityService() {
     }
 
     companion object {
+        const val MIN_TAP_GAP_MS = 60L
         const val DOUBLE_TAP_WINDOW_MS = 280L
         const val TOUCH_SLOP_DP = 24
     }

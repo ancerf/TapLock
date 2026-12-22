@@ -2,7 +2,7 @@
 
 Generated configuration:
 - Package name: `com.taplock.accessibility`
-- Active zone: `home-area`
+- Active zone: `full-screen`
 - Double-tap window: `280 ms`
 - Touch slop radius: `24 dp`
 - Strategy: `API 28+ GLOBAL_ACTION_LOCK_SCREEN`
