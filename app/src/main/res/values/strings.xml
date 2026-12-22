@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TapLock</string>
+    <string name="accessibility_service_description">Detects a double tap on your configured screen zone and locks the display via the system Lock Screen action. No screen text, passwords, or personal content are read or transmitted.</string>
+</resources>
